@@ -1,0 +1,415 @@
+# Pengoops - iPhone kurulumu (Codemagic)
+# Dosya adi tam olarak codemagic.yaml olmali ve Pengoops'un KENDI deposunun en ustunde durmali.
+# Ilk oyundan (Reef Keeper) ayridir: onun deposuna, degisken grubuna ve Drive dosyasina dokunmaz.
+#
+# NASIL CALISIR
+#   1. Unity'de Penguen > iPhone Icin Hazirla, Telefon/PengoopsIos.zip dosyasini uretir.
+#   2. Bu dosya Google Drive'a yuklenir ve "baglantiya sahip herkes gorebilir" yapilir.
+#   3. Asagidaki is onu indirir, imzalar ve iPhone'a kurulabilen .ipa dosyasini yapar.
+#   4. .ipa bu deponun Releases bolumune, kurulum sayfasi GitHub Pages'e konur. Sayfanin adresi son adimda yazar:
+#      iPhone'da Safari ile acilir, Yukle'ye basilir. (Codemagic'in kendi paylasma sayfasi yalnizca ekip hesaplarinda var.)
+#
+# GITHUB DEPOSU: herkese acik (Public) ve README'li olmali; telefon gizli depodan indiremez.
+#   Dosyayi herkes indirebilir ama yalnizca Apple hesabinda kayitli telefonlara kurulur.
+#
+# CODEMAGIC'TE GIRILECEKLER (bu dosyada sifre ve anahtar YOK)
+#   Degisken grubu: pengoops_signing
+#     CERTIFICATE_PRIVATE_KEY : ilk oyunda kullanilan imza anahtarinin AYNISI (Secure). Yeni anahtar uretme:
+#                               Apple hesabindaki sertifika sayisi sinirlidir, ayni anahtar var olan sertifikayi kullanir.
+#     PROJECT_ZIP_URL         : Drive'daki PengoopsIos.zip dosyasinin baglantisi (Secure)
+#     PENGOOPS_GH_TOKEN       : GitHub'in sinirli anahtari (fine-grained): yalnizca bu depo secili, Contents ve Pages
+#                               izinleri "Read and write" (Secure). Ilk oyunun anahtari kullanilmaz.
+#   Apple baglantisi: Codemagic'te zaten kayitli olan "reefkeeper" adli App Store Connect anahtari kullanilir, degistirilmez.
+#   Telefon: iPhone'un Apple hesabinda kayitli olmasi gerekir. Ilk oyun o telefona boyle kurulduysa zaten kayitlidir.
+
+workflows:
+
+  pengoops-iphone:
+    name: Pengoops - iPhone kurulumu
+    instance_type: mac_mini_m2
+    max_build_duration: 45 # ucretsiz sure ayda 250 dakika ve ilk oyunla ortak: takilan bir is hepsini harcamasin
+    integrations:
+      app_store_connect: reefkeeper
+    environment:
+      groups:
+        - pengoops_signing
+      vars:
+        BUNDLE_ID: com.batuhankaya.pengoops
+        GH_REPO: batuhankayaq/pengoops
+        TEAM_ID: KT8GH92KTU
+        XCODE_SCHEME: Unity-iPhone
+      xcode: 26.6
+    scripts:
+
+      # Saniyeler surer: depo ya da anahtar yanlissa imza ve derleme baslamadan anlasilir.
+      - name: 1 - GitHub deposunu dene
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          : "${PENGOOPS_GH_TOKEN:?PENGOOPS_GH_TOKEN yok: Codemagic > Pengoops > Environment variables, grup pengoops_signing}"
+          cat > /tmp/yayinla.py <<'PY'
+          # Kurulum sayfasi: .ipa dosyasini bu deponun Releases bolumune, sayfayi GitHub Pages'e koyar.
+          #   yayinla.py --dene    : yalnizca depoyu ve anahtari dener
+          #   yayinla.py oyun.ipa  : yayinlar
+          import base64, json, os, plistlib, re, subprocess, sys, tempfile, time, urllib.parse, zipfile
+
+          TOKEN = os.environ.get("PENGOOPS_GH_TOKEN", "").strip()
+          REPO = (os.environ.get("CM_REPO_SLUG") or os.environ.get("GH_REPO") or "").strip()
+          BUNDLE = os.environ.get("BUNDLE_ID", "")
+          NO = os.environ.get("PROJECT_BUILD_NUMBER") or os.environ.get("BUILD_NUMBER") or "1"
+          API = os.environ.get("GH_API", "https://api.github.com") + "/repos/" + REPO
+          UPLOADS = os.environ.get("GH_UPLOADS", "https://uploads.github.com") + "/repos/" + REPO
+
+          PAGE = """<!doctype html>
+          <html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta name="robots" content="noindex,nofollow"><title>Pengoops</title>
+          <style>
+          body{margin:0;font:18px/1.5 -apple-system,system-ui,sans-serif;background:#dff3ff;color:#123}
+          main{max-width:520px;margin:auto;padding:32px 22px}
+          a{display:block;text-align:center;background:#1583d8;color:#fff;font-weight:700;font-size:22px;padding:16px;border-radius:14px;text-decoration:none}
+          li{margin:8px 0}
+          </style></head><body><main>
+          <h1>Pengoops</h1>
+          <a href="@@LINK@@">Y&#252;kle</a>
+          <ol>
+          <li>Bu sayfay&#305; iPhone'da <b>Safari</b> ile a&#231;.</li>
+          <li><b>Y&#252;kle</b>'ye dokun, &#231;&#305;kan soruda yine <b>Y&#252;kle</b> de. Oyun ana ekrana iner.</li>
+          <li>Oyun a&#231;&#305;l&#305;rken "Geli&#351;tirici Modu gerekli" derse: Ayarlar &#8250; Gizlilik ve G&#252;venlik &#8250; Geli&#351;tirici Modu'nu a&#231;, telefon yeniden ba&#351;las&#305;n.</li>
+          </ol>
+          <p>Yaln&#305;zca Apple hesab&#305;nda kay&#305;tl&#305; telefonlara kurulur.</p>
+          <p><small>S&#252;r&#252;m @@VERSION@@ (@@NO@@)</small></p>
+          </main></body></html>
+          """
+
+
+          def stop(text):
+              print("HATA:", text)
+              sys.exit(1)
+
+
+          def call(method, url, body=None, upload=None, tries=3):
+              for k in range(tries):
+                  with tempfile.TemporaryDirectory() as box:
+                      out, send = os.path.join(box, "out"), os.path.join(box, "send")
+                      cmd = ["curl", "-sS", "-K", "-", "-X", method, "-o", out, "-w", "%{http_code}", "--max-time", "1500",
+                             "-H", "Accept: application/vnd.github+json", "-H", "X-GitHub-Api-Version: 2022-11-28", "-H", "User-Agent: codemagic"]
+                      if upload:
+                          cmd += ["-H", "Content-Type: application/octet-stream", "--data-binary", "@" + upload]
+                      elif body is not None:
+                          with open(send, "w") as f:
+                              json.dump(body, f)
+                          cmd += ["-H", "Content-Type: application/json", "--data-binary", "@" + send]
+                      # Anahtar komut satirinda gorunmesin diye ayri verilir.
+                      run = subprocess.run(cmd + [url], input='header = "Authorization: Bearer %s"\n' % TOKEN, capture_output=True, text=True)
+                      raw = b""
+                      if os.path.exists(out):
+                          with open(out, "rb") as f:
+                              raw = f.read()
+                  code = int(run.stdout.strip() or 0)
+                  try:
+                      answer = json.loads(raw) if raw else {}
+                  except ValueError:
+                      answer = {"message": raw[:200].decode("utf-8", "replace")}
+                  if run.returncode != 0:
+                      code, answer = 0, {"message": run.stderr.strip()[:200]}
+                  if 0 < code < 500:
+                      break
+                  time.sleep(4 * (k + 1))
+              return code, answer
+
+
+          def check():
+              if not REPO:
+                  stop("depo adi bulunamadi (GH_REPO bos).")
+              if "reefkeeper" in REPO.lower():
+                  stop("burasi ilk oyunun deposu. Pengoops'un kendi deposu olmali.")
+              code, repo = call("GET", API)
+              if code == 401:
+                  stop("GitHub anahtari gecersiz ya da suresi dolmus. Yeni anahtar olustur, PENGOOPS_GH_TOKEN'i guncelle.")
+              if code != 200:
+                  stop("depo acilamadi (%s): %s. Anahtar olusturulurken bu depo secilmis olmali." % (code, REPO))
+              if repo.get("private"):
+                  stop("depo gizli, iPhone buradan indiremez. GitHub > %s > Settings > Change visibility > Public yap." % REPO)
+              if (repo.get("permissions") or {}).get("push") is False:
+                  stop("anahtarin yazma izni yok. Contents ve Pages izinleri Read and write olmali.")
+              print("depo tamam:", REPO)
+              return repo.get("default_branch") or "main"
+
+
+          def read(ipa):
+              with zipfile.ZipFile(ipa) as z:
+                  names = z.namelist()
+                  info = next((n for n in names if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)), "")
+                  profile = info.replace("Info.plist", "embedded.mobileprovision")
+                  if not info or profile not in names:
+                      stop("kurulum dosyasi eksik ya da imzasiz")
+                  game, raw = plistlib.loads(z.read(info)), z.read(profile)
+              if game.get("CFBundleIdentifier") != BUNDLE:
+                  stop("bu dosya Pengoops degil: %s" % game.get("CFBundleIdentifier"))
+              phones = plistlib.loads(raw[raw.find(b"<?xml"):raw.rfind(b"</plist>") + 8]).get("ProvisionedDevices") or []
+              if not phones:
+                  stop("bu dosya telefona kurulamaz: profilinde kayitli telefon yok (Apple hesabi > Devices)")
+              print("kurulabilecek telefon sayisi:", len(phones))
+              return str(game.get("CFBundleShortVersionString") or "1.0")
+
+
+          def put(name, data, branch):
+              url = "%s/contents/%s" % (API, name)
+              for k in range(4):
+                  code, old = call("GET", url + "?ref=" + urllib.parse.quote(branch, safe=""))
+                  body = {"message": "Pengoops %s: %s" % (NO, name), "content": base64.b64encode(data).decode(), "branch": branch}
+                  if code == 200:
+                      body["sha"] = old["sha"]
+                  code, answer = call("PUT", url, body)
+                  if code in (200, 201):
+                      return
+                  if code not in (409, 422):
+                      break
+                  time.sleep(3 * (k + 1))  # arka arkaya yazinca GitHub bazen geri cevirir
+              stop("%s yazilamadi (%s): %s" % (name, code, answer.get("message")))
+
+
+          def publish(ipa):
+              branch, version = check(), read(ipa)
+              tag, name = "yapi-" + NO, "Pengoops-%s.ipa" % NO
+              code, release = call("POST", API + "/releases", {"tag_name": tag, "target_commitish": branch, "name": "Pengoops %s (%s)" % (version, NO)})
+              if code == 422:  # ayni numara daha once yayinlanmis
+                  code, release = call("GET", API + "/releases/tags/" + tag)
+              if code not in (200, 201):
+                  stop("Releases bolumune yazilamadi (%s): %s" % (code, release.get("message")))
+              place = "/releases/%s" % release["id"]
+              for k in range(3):
+                  for old in call("GET", API + place)[1].get("assets") or []:
+                      if old["name"] == name:  # yarim kalan ya da eski dosya
+                          call("DELETE", "%s/releases/assets/%s" % (API, old["id"]))
+                  code, asset = call("POST", "%s%s/assets?name=%s" % (UPLOADS, place, name), upload=ipa, tries=1)
+                  if code == 201:
+                      break
+              if code != 201:
+                  stop("oyun dosyasi yuklenemedi (%s): %s" % (code, asset.get("message")))
+
+              code, page = call("GET", API + "/pages")
+              if code != 200:
+                  code, page = call("POST", API + "/pages", {"source": {"branch": branch, "path": "/"}})
+              if code not in (200, 201):
+                  print("UYARI: sayfa acilamadi (%s). GitHub > %s > Settings > Pages > Branch: %s, / (root) > Save" % (code, REPO, branch))
+              site = (page.get("html_url") or "https://%s.github.io/%s" % tuple(REPO.split("/"))).replace("http://", "https://").rstrip("/")
+
+              manifest = "kur-%s.plist" % NO  # her yapida yeni ad: telefon eskisini hatirlamasin
+              put(manifest, plistlib.dumps({"items": [{
+                  "assets": [{"kind": "software-package", "url": asset["browser_download_url"]}],
+                  "metadata": {"bundle-identifier": BUNDLE, "bundle-version": version, "kind": "software", "title": "Pengoops"}}]}), branch)
+              link = "itms-services://?action=download-manifest&amp;url=%s/%s" % (site, manifest)
+              put("index.html", PAGE.replace("@@LINK@@", link).replace("@@VERSION@@", version).replace("@@NO@@", NO).encode("ascii"), branch)
+              print("\n=== HAZIR ===\niPhone'da Safari ile ac:\n  %s/\nSayfanin altinda (%s) yazmali; GitHub sayfayi 1-3 dakika gec yenileyebilir." % (site, NO))
+
+
+          if sys.argv[1] == "--dene":
+              check()
+          else:
+              publish(sys.argv[1])
+          PY
+          python3 /tmp/yayinla.py --dene
+
+      # Imza once denenir: anahtar yanlissa buyuk dosya indirilmeden, birkac dakikada anlasilir.
+      - name: 2 - Imza dosyalari (sertifika + profil)
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          sw_vers -productVersion; xcodebuild -version
+          : "${CERTIFICATE_PRIVATE_KEY:?CERTIFICATE_PRIVATE_KEY yok: Codemagic > Pengoops > Environment variables, grup pengoops_signing}"
+          : "${PROJECT_ZIP_URL:?PROJECT_ZIP_URL yok: Codemagic > Pengoops > Environment variables, grup pengoops_signing}"
+
+          # Anahtar yapistirilirken satir sonlari bozulmus olabilir; bicimi duzeltilir.
+          case "$CERTIFICATE_PRIVATE_KEY" in
+            *"BEGIN OPENSSH PRIVATE KEY"*) echo "HATA: anahtar OPENSSH biciminde. Ilk oyunda kullanilan anahtari yapistir."; exit 1;;
+          esac
+          BODY=$(printf '%s' "$CERTIFICATE_PRIVATE_KEY" | sed -E 's/-----(BEGIN|END)[A-Z ]*PRIVATE KEY-----//g' | tr -d ' \r\n\t')
+          if [ "${#BODY}" -lt 1200 ]; then echo "HATA: CERTIFICATE_PRIVATE_KEY cok kisa (${#BODY} harf): anahtarin tamami yapistirilmamis."; exit 1; fi
+          WRAPPED=$(printf '%s' "$BODY" | fold -w 64)
+          export CERTIFICATE_PRIVATE_KEY="$(printf -- '-----BEGIN RSA PRIVATE KEY-----\n%s\n-----END RSA PRIVATE KEY-----' "$WRAPPED")"
+
+          echo "=== Apple hesabindaki kayitli iPhone ve iPad'ler ==="
+          app-store-connect list-devices --platform IOS --status ENABLED --json > /tmp/cihazlar.json 2> /tmp/cihazlar.err || echo "UYARI: cihaz listesi alinamadi"
+          DEVICES=$(grep -o '"udid"' /tmp/cihazlar.json | wc -l | tr -d ' ' || true)
+          echo "kayitli cihaz: ${DEVICES:-0}"
+
+          keychain initialize
+          app-store-connect fetch-signing-files "$BUNDLE_ID" --type IOS_APP_ADHOC --strict-match-identifier --create
+          keychain add-certificates
+          security find-identity -v -p codesigning || true
+
+          echo "=== Profil ==="
+          for p in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"*.mobileprovision "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision; do
+            [ -f "$p" ] || continue
+            security cms -D -i "$p" > /tmp/profil.plist
+            /usr/libexec/PlistBuddy -c "Print :Name" /tmp/profil.plist || true
+            /usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" /tmp/profil.plist || true
+            IN_PROFILE=$(/usr/libexec/PlistBuddy -c "Print :ProvisionedDevices" /tmp/profil.plist 2>/dev/null | grep -cE '^ +[0-9A-Fa-f-]{20,}$' || true)
+            echo "profildeki cihaz: ${IN_PROFILE:-0}"
+            if [ "${IN_PROFILE:-0}" -lt "${DEVICES:-0}" ]; then
+              echo "UYARI: sonradan eklenen bir telefon bu profilde yok. Oyun ona kurulmazsa developer.apple.com > Profiles"
+              echo "       bolumunde yalnizca $BUNDLE_ID profilini sil ve bu isi yeniden calistir."
+            fi
+          done
+
+      - name: 3 - Unity'nin iPhone projesini indir ve ac
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          WORK="$CM_BUILD_DIR/ios_work"
+          ZIP="$WORK/pengoops.zip"
+          rm -rf "$WORK"; mkdir -p "$WORK/src"
+          valid_zip() { python3 -c "import sys,zipfile; sys.exit(0 if len(zipfile.ZipFile(sys.argv[1]).namelist())>10 else 1)" "$1" 2>/dev/null; }
+          case "$PROJECT_ZIP_URL" in
+            *drive.google.com*|*docs.google.com*|*drive.usercontent.google.com*)
+              FID=$(echo "$PROJECT_ZIP_URL" | sed -nE 's#.*/d/([A-Za-z0-9_-]+).*#\1#p; s#.*[?&]id=([A-Za-z0-9_-]+).*#\1#p' | head -n 1)
+              python3 -m pip install --quiet --upgrade gdown 2>/dev/null || python3 -m pip install --quiet --break-system-packages --upgrade gdown
+              python3 -m gdown --fuzzy "$PROJECT_ZIP_URL" -O "$ZIP" || true
+              if ! valid_zip "$ZIP" && [ -n "${FID:-}" ]; then
+                echo "gdown olmadi, dogrudan indiriliyor"
+                curl -L --fail --retry 3 -o "$ZIP" "https://drive.usercontent.google.com/download?id=${FID}&export=download&confirm=t" || true
+              fi
+              ;;
+            *)
+              curl -L --fail --retry 3 -o "$ZIP" "$PROJECT_ZIP_URL"
+              ;;
+          esac
+          if ! valid_zip "$ZIP"; then
+            echo "HATA: inen dosya zip degil. Drive'da PengoopsIos.zip icin 'baglantiya sahip herkes' secili olmali."
+            exit 1
+          fi
+          unzip -q "$ZIP" -d "$WORK/src"
+          rm -f "$ZIP"
+          echo "acilan dosya: $(find "$WORK/src" -type f | wc -l | tr -d ' ')"
+
+      - name: 4 - Projeyi hazirla
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          WORK="$CM_BUILD_DIR/ios_work"
+          XCODEPROJ=$(find "$WORK/src" -maxdepth 4 -name "Unity-iPhone.xcodeproj" -type d | head -n 1 || true)
+          if [ -z "$XCODEPROJ" ]; then echo "HATA: zip icinde Unity-iPhone.xcodeproj yok"; find "$WORK/src" -maxdepth 3 | head -n 60; exit 1; fi
+          PROJ_DIR="$(cd "$(dirname "$XCODEPROJ")" && pwd)"
+          echo "PROJ_DIR=$PROJ_DIR" >> "$CM_ENV"
+          cd "$PROJ_DIR"
+
+          # Yanlislikla ilk oyunun dosyasi verilirse burada durur.
+          if ! grep -q "$BUNDLE_ID" Unity-iPhone.xcodeproj/project.pbxproj; then
+            echo "HATA: bu zip Pengoops'a ait degil ($BUNDLE_ID bulunamadi). PROJECT_ZIP_URL baglantisini kontrol et."
+            exit 1
+          fi
+
+          echo "=== Calistirma izinleri (Windows'ta yapilan zip'te bulunmaz) ==="
+          chmod -R u+rwX .
+          python3 - <<'PY'
+          import os
+          MACHO = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+          count = 0
+          for folder, _, files in os.walk("."):
+              for name in files:
+                  path = os.path.join(folder, name)
+                  if os.path.islink(path):
+                      continue
+                  with open(path, "rb") as f:
+                      head = f.read(4)
+                  if head in MACHO or head[:2] == b"#!" or name.endswith((".sh", ".command")):
+                      os.chmod(path, os.stat(path).st_mode | 0o111)
+                      count += 1
+          print("izin verilen dosya:", count)
+          PY
+
+          BUILD_NO="${PROJECT_BUILD_NUMBER:-${BUILD_NUMBER:-1}}"
+          plutil -replace CFBundleVersion -string "$BUILD_NO" Info.plist
+          plutil -p Info.plist | grep -E "CFBundle(Short)?Version|CFBundleIdentifier|MinimumOSVersion" || true
+
+          # Yalnizca oyunun kendisi imzalanir; icindeki parcalar oyuna eklenirken onun kimligiyle imzalanir.
+          cat > "$WORK/imza.py" <<'PY'
+          import re, sys, pathlib
+          PARTS = ("com.apple.product-type.framework", "com.apple.product-type.bundle")
+          NEW = [("CODE_SIGNING_ALLOWED", "NO"), ("CODE_SIGNING_REQUIRED", "NO"), ("CODE_SIGN_IDENTITY", '""'), ("CODE_SIGN_STYLE", "Manual")]
+          DROP = set(k for k, _ in NEW) | {"PROVISIONING_PROFILE_SPECIFIER", "PROVISIONING_PROFILE"}
+          TARGET = re.compile(r'\n\t\t([0-9A-Fa-f]{24}) /\* ([^\n]*?) \*/ = \{\n\t\t\tisa = PBXNativeTarget;\n(.*?)\n\t\t\};', re.S)
+          LIST = re.compile(r'\n\t\t([0-9A-Fa-f]{24}) /\* [^\n]*? \*/ = \{\n\t\t\tisa = XCConfigurationList;\n\t\t\tbuildConfigurations = \(\n(.*?)\n\t\t\t\);', re.S)
+          HEAD = re.compile(r'^\t\t([0-9A-Fa-f]{24}) /\* .* \*/ = \{$')
+
+          path = pathlib.Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8", errors="surrogateescape").replace("\r\n", "\n")
+          lists = {m.group(1): re.findall(r'([0-9A-Fa-f]{24})', m.group(2)) for m in LIST.finditer(text)}
+          wanted = {}
+          for m in TARGET.finditer(text):
+              configs = re.search(r'buildConfigurationList = ([0-9A-Fa-f]{24})', m.group(3))
+              kind = re.search(r'productType = "?([^";\s]+)"?;', m.group(3))
+              if configs and kind and kind.group(1) in PARTS:
+                  for c in lists.get(configs.group(1), []):
+                      wanted[c] = m.group(2)
+          lines, out, done, i = text.split("\n"), [], [], 0
+          while i < len(lines):
+              line = lines[i]
+              out.append(line)
+              i += 1
+              m = HEAD.match(line)
+              if not (m and m.group(1) in wanted and i < len(lines) and lines[i] == "\t\t\tisa = XCBuildConfiguration;"):
+                  continue
+              while i < len(lines) and lines[i] != "\t\t\tbuildSettings = {":
+                  out.append(lines[i])
+                  i += 1
+              if i >= len(lines):
+                  break
+              out.append(lines[i])
+              i += 1
+              out.extend("\t\t\t\t%s = %s;" % pair for pair in NEW)
+              while i < len(lines) and lines[i] != "\t\t\t};":
+                  key = lines[i].strip().split(" = ")[0].strip().strip('"').split("[")[0]
+                  if key not in DROP:
+                      out.append(lines[i])
+                  i += 1
+              done.append(wanted[m.group(1)])
+          path.write_text("\n".join(out), encoding="utf-8", errors="surrogateescape")
+          print("imzasi oyuna birakilan parcalar:", ", ".join(sorted(set(done))) or "yok")
+          PY
+          python3 "$WORK/imza.py" Unity-iPhone.xcodeproj/project.pbxproj
+
+          if [ -f Podfile ] && grep -Eq "^[[:space:]]*pod[[:space:]]+['\"]" Podfile; then
+            pod install --repo-update
+            if [ -d Unity-iPhone.xcworkspace ]; then echo "USE_WORKSPACE=1" >> "$CM_ENV"; fi
+            python3 "$WORK/imza.py" Pods/Pods.xcodeproj/project.pbxproj
+          fi
+
+          xcode-project use-profiles --project "$PROJ_DIR/Unity-iPhone.xcodeproj"
+
+      - name: 5 - Kurulum dosyasini (.ipa) yap
+        script: |
+          #!/usr/bin/env bash
+          set -uo pipefail
+          cd "$CM_BUILD_DIR"
+          rm -rf /tmp/xcodebuild_logs || true
+          if [ "${USE_WORKSPACE:-0}" = "1" ]; then
+            SOURCE=(--workspace "$PROJ_DIR/Unity-iPhone.xcworkspace")
+          else
+            SOURCE=(--project "$PROJ_DIR/Unity-iPhone.xcodeproj")
+          fi
+          xcode-project build-ipa "${SOURCE[@]}" --scheme "$XCODE_SCHEME" \
+            --archive-flags="-destination generic/platform=iOS DEVELOPMENT_TEAM=$TEAM_ID COMPILER_INDEX_STORE_ENABLE=NO"
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            echo "=== DERLEME HATASI ($RC) ==="
+            for f in /tmp/xcodebuild_logs/*.log; do
+              [ -f "$f" ] || continue
+              grep -nE "error:|\*\* (ARCHIVE|BUILD|EXPORT) FAILED|requires a development team|No signing certificate|No profile|Undefined symbols|fatal error" "$f" | head -n 60
+            done
+            exit "$RC"
+          fi
+          ls -la build/ios/ipa
+
+      - name: 6 - Kurulum sayfasini yayinla
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          IPA=$(ls -t build/ios/ipa/*.ipa | head -n 1)
+          python3 /tmp/yayinla.py "$IPA"
+
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
