@@ -9,6 +9,11 @@
 #   4. .ipa bu deponun Releases bolumune, kurulum sayfasi GitHub Pages'e konur. Sayfanin adresi son adimda yazar:
 #      iPhone'da Safari ile acilir, Yukle'ye basilir. (Codemagic'in kendi paylasma sayfasi yalnizca ekip hesaplarinda var.)
 #
+# IKI IS VAR
+#   pengoops-iphone     : kayitli telefonlara dogrudan kurulan surum ve kurulum sayfasi (yukaridaki adimlar).
+#   pengoops-testflight : ayni zip'i App Store profiliyle imzalayip App Store Connect'e yukler. Incelemeye gondermez;
+#                         yapi Apple'da islenince TestFlight'ta gorunur. Zip magaza surumu olmali (TelefonaKur.ExportForIphone).
+#
 # GITHUB DEPOSU: herkese acik (Public) ve README'li olmali; telefon gizli depodan indiremez.
 #   Dosyayi herkes indirebilir ama yalnizca Apple hesabinda kayitli telefonlara kurulur.
 #
@@ -212,7 +217,8 @@ workflows:
           python3 /tmp/yayinla.py --dene
 
       # Imza once denenir: anahtar yanlissa buyuk dosya indirilmeden, birkac dakikada anlasilir.
-      - name: 2 - Imza dosyalari (sertifika + profil)
+      - &imza
+        name: 2 - Imza dosyalari (sertifika + profil)
         script: |
           #!/usr/bin/env bash
           set -euo pipefail
@@ -235,7 +241,7 @@ workflows:
           echo "kayitli cihaz: ${DEVICES:-0}"
 
           keychain initialize
-          app-store-connect fetch-signing-files "$BUNDLE_ID" --type IOS_APP_ADHOC --strict-match-identifier --create
+          app-store-connect fetch-signing-files "$BUNDLE_ID" --type "${PROFILE_TYPE:-IOS_APP_ADHOC}" --strict-match-identifier --create
           keychain add-certificates
           security find-identity -v -p codesigning || true
 
@@ -247,13 +253,14 @@ workflows:
             /usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" /tmp/profil.plist || true
             IN_PROFILE=$(/usr/libexec/PlistBuddy -c "Print :ProvisionedDevices" /tmp/profil.plist 2>/dev/null | grep -cE '^ +[0-9A-Fa-f-]{20,}$' || true)
             echo "profildeki cihaz: ${IN_PROFILE:-0}"
-            if [ "${IN_PROFILE:-0}" -lt "${DEVICES:-0}" ]; then
+            if [ "${PROFILE_TYPE:-IOS_APP_ADHOC}" = IOS_APP_ADHOC ] && [ "${IN_PROFILE:-0}" -lt "${DEVICES:-0}" ]; then
               echo "UYARI: sonradan eklenen bir telefon bu profilde yok. Oyun ona kurulmazsa developer.apple.com > Profiles"
               echo "       bolumunde yalnizca $BUNDLE_ID profilini sil ve bu isi yeniden calistir."
             fi
           done
 
-      - name: 3 - Unity'nin iPhone projesini indir ve ac
+      - &indir
+        name: 3 - Unity'nin iPhone projesini indir ve ac
         script: |
           #!/usr/bin/env bash
           set -euo pipefail
@@ -283,7 +290,8 @@ workflows:
           rm -f "$ZIP"
           echo "acilan dosya: $(find "$WORK/src" -type f | wc -l | tr -d ' ')"
 
-      - name: 4 - Projeyi hazirla
+      - &hazirla
+        name: 4 - Projeyi hazirla
         script: |
           #!/usr/bin/env bash
           set -euo pipefail
@@ -321,6 +329,7 @@ workflows:
 
           BUILD_NO="${PROJECT_BUILD_NUMBER:-${BUILD_NUMBER:-1}}"
           plutil -replace CFBundleVersion -string "$BUILD_NO" Info.plist
+          plutil -replace ITSAppUsesNonExemptEncryption -bool false Info.plist # yalnizca standart baglanti sifrelemesi (TLS/DTLS) var
           plutil -p Info.plist | grep -E "CFBundle(Short)?Version|CFBundleIdentifier|MinimumOSVersion" || true
 
           # Yalnizca oyunun kendisi imzalanir; icindeki parcalar oyuna eklenirken onun kimligiyle imzalanir.
@@ -378,7 +387,8 @@ workflows:
 
           xcode-project use-profiles --project "$PROJ_DIR/Unity-iPhone.xcodeproj"
 
-      - name: 5 - Kurulum dosyasini (.ipa) yap
+      - &derle
+        name: 5 - Kurulum dosyasini (.ipa) yap
         script: |
           #!/usr/bin/env bash
           set -uo pipefail
@@ -413,3 +423,31 @@ workflows:
     artifacts:
       - build/ios/ipa/*.ipa
       - /tmp/xcodebuild_logs/*.log
+
+  # Magazaya giden surum. Kurulum sayfasina ve pengoops-iphone isinin imza profiline dokunmaz.
+  pengoops-testflight:
+    name: Pengoops - TestFlight
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    integrations:
+      app_store_connect: reefkeeper
+    environment:
+      groups:
+        - pengoops_signing
+      vars:
+        BUNDLE_ID: com.batuhankaya.pengoops
+        TEAM_ID: KT8GH92KTU
+        XCODE_SCHEME: Unity-iPhone
+        PROFILE_TYPE: IOS_APP_STORE
+      xcode: 26.6
+    scripts:
+      - *imza
+      - *indir
+      - *hazirla
+      - *derle
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+    publishing:
+      app_store_connect:
+        auth: integration # yalnizca yukler, incelemeye gondermez
