@@ -20,12 +20,13 @@
 # CODEMAGIC'TE GIRILECEKLER (bu dosyada sifre ve anahtar YOK)
 #   Degisken grubu: pengoops_signing
 #     CERTIFICATE_PRIVATE_KEY : ilk oyunda kullanilan imza anahtarinin AYNISI (Secure). Yeni anahtar uretme:
-#                               Apple hesabindaki sertifika sayisi sinirlidir, ayni anahtar var olan sertifikayi kullanir.
+#                               Apple hesabindaki sertifika sayisi sinirlidir, ayni anahtar hep ayni sertifikayi kullanir.
 #     PROJECT_ZIP_URL         : Drive'daki PengoopsIos.zip dosyasinin baglantisi (Secure)
 #     PENGOOPS_GH_TOKEN       : GitHub'in sinirli anahtari (fine-grained): yalnizca bu depo secili, Contents ve Pages
 #                               izinleri "Read and write" (Secure). Ilk oyunun anahtari kullanilmaz.
-#   Apple baglantisi: Codemagic'te zaten kayitli olan "reefkeeper" adli App Store Connect anahtari kullanilir, degistirilmez.
-#   Telefon: iPhone'un Apple hesabinda kayitli olmasi gerekir. Ilk oyun o telefona boyle kurulduysa zaten kayitlidir.
+#   Apple baglantisi: Pengoops'un kendi Apple hesabinin App Store Connect anahtari, Codemagic'te "pengoops" adiyla kayitli olmali.
+#                     Ilk oyunun "reefkeeper" adli anahtari baska bir Apple hesabinindir: kullanilmaz, degistirilmez.
+#   Telefon: iPhone'un bu Apple hesabinda (developer.apple.com > Devices) kayitli olmasi gerekir.
 
 workflows:
 
@@ -34,14 +35,14 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 45 # ucretsiz sure ayda 250 dakika ve ilk oyunla ortak: takilan bir is hepsini harcamasin
     integrations:
-      app_store_connect: reefkeeper
+      app_store_connect: pengoops
     environment:
       groups:
         - pengoops_signing
       vars:
-        BUNDLE_ID: com.batuhankaya.pengoops
+        BUNDLE_ID: com.kayagame.pengoops
         GH_REPO: batuhankayaq/pengoops
-        TEAM_ID: KT8GH92KTU
+        TEAM_ID: X823ZVSKU3
         XCODE_SCHEME: Unity-iPhone
       xcode: 26.6
     scripts:
@@ -302,8 +303,12 @@ workflows:
           echo "PROJ_DIR=$PROJ_DIR" >> "$CM_ENV"
           cd "$PROJ_DIR"
 
+          # Pengoops'un iPhone kimligi 30.12.2026'da degisti (yeni Apple hesabi). O gunden once uretilen zip'te eskisi yazar, burada yenilenir.
+          PBX=Unity-iPhone.xcodeproj/project.pbxproj
+          LC_ALL=C sed -i '' 's/com\.batuhankaya\.pengoops/'"$BUNDLE_ID"'/g' "$PBX"
+
           # Yanlislikla ilk oyunun dosyasi verilirse burada durur.
-          if ! grep -q "$BUNDLE_ID" Unity-iPhone.xcodeproj/project.pbxproj; then
+          if ! grep -q "PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID;" "$PBX"; then
             echo "HATA: bu zip Pengoops'a ait degil ($BUNDLE_ID bulunamadi). PROJECT_ZIP_URL baglantisini kontrol et."
             exit 1
           fi
@@ -430,13 +435,13 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 45
     integrations:
-      app_store_connect: reefkeeper
+      app_store_connect: pengoops
     environment:
       groups:
         - pengoops_signing
       vars:
-        BUNDLE_ID: com.batuhankaya.pengoops
-        TEAM_ID: KT8GH92KTU
+        BUNDLE_ID: com.kayagame.pengoops
+        TEAM_ID: X823ZVSKU3
         XCODE_SCHEME: Unity-iPhone
         PROFILE_TYPE: IOS_APP_STORE
       xcode: 26.6
